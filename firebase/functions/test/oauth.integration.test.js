@@ -182,6 +182,7 @@ test("authorize GET renders consent, never redirects on a bad client", async () 
   // que permiten las herramientas del MCP.
   assert.match(html, /create, read and delete your\s+reminders/);
   assert.match(html, /read your lists and notes/);
+  assert.match(html, /add notes to those lists/);
 
   const unknown = await fetch(`${OAUTH}/oauth/authorize?` +
     authorizeQuery("nope", challenge), { redirect: "manual" });

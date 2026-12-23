@@ -3,7 +3,7 @@
 const { after, before, test } = require("node:test");
 const assert = require("node:assert/strict");
 const admin = require("firebase-admin");
-const { hashMcpToken, isRealDate, parseReminderInput } =
+const { createNotes, hashMcpToken, isRealDate, parseReminderInput } =
   require("../lib/mcp");
 
 const PROJECT_ID = "demo-secretaria";
@@ -46,8 +46,10 @@ function at(seconds) {
 
 before(async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, "Run with the Firestore emulator.");
+  assert.ok(process.env.FIREBASE_AUTH_EMULATOR_HOST, "Run with the Auth emulator.");
   admin.initializeApp({ projectId: PROJECT_ID });
   db = admin.firestore();
+  await admin.auth().createUser({ uid: UID, email: "author@example.com" });
   await db.collection("mcpTokens").doc(hashMcpToken(TOKEN)).set({
     uid: UID, revoked: false,
   });
@@ -95,14 +97,15 @@ test("initialize and tools/list", async () => {
   const list = await (await rpc({
     jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
   assert.deepEqual(list.result.tools.map((t) => t.name), ["create_reminder",
-    "list_reminders", "delete_reminder", "list_lists", "list_notes"]);
+    "list_reminders", "delete_reminder", "list_lists", "list_notes",
+    "add_notes"]);
   // Los clientes piden confirmacion segun estas pistas.
   assert.deepEqual(list.result.tools
     .filter((t) => t.annotations.destructiveHint).map((t) => t.name),
   ["delete_reminder"]);
   assert.deepEqual(list.result.tools
     .filter((t) => !t.annotations.readOnlyHint).map((t) => t.name),
-  ["create_reminder", "delete_reminder"]);
+  ["create_reminder", "delete_reminder", "add_notes"]);
   const note = await rpc({
     jsonrpc: "2.0", method: "notifications/initialized" });
   assert.equal(note.status, 202);
@@ -343,4 +346,129 @@ test("list_notes only opens lists the user can see", async () => {
   // Al dejar de compartirla, el acceso se corta en la siguiente llamada.
   await db.doc(`${THEIRS}/viaje`).update({ contributors: ["other-user"] });
   assert.equal((await tool("list_notes", { listId: "viaje" })).isError, true);
+});
+
+async function notesIn(path) {
+  const notes = await db.collection(`${path}/notes`).orderBy("order").get();
+  return notes.docs.map((d) => d.data());
+}
+
+test("add_notes writes what the app writes, at the end of the list", async () => {
+  await db.doc(`users/${UID}`).set({ defaultNoteColor: 0xFFC8E6C9 });
+  await db.doc(`${MINE}/recados`).set({
+    name: "Recados", contributors: [UID], date: at(1) });
+  // Una nota con posicion 7: el hueco que queda tras borrar desde la app.
+  await db.doc(`${MINE}/recados/notes/vieja`).set({
+    title: "Vieja", content: "", completed: false, order: 7, date: at(1),
+    creator: "author@example.com", creatorId: UID, color: 1 });
+
+  const added = await tool("add_notes", { listId: "recados", notes: [
+    { title: " Leche ", content: " 2 litros " }, { title: "Pan" }] });
+  assert.deepEqual(added.content[0].text,
+    "Added to \"Recados\": \"Leche\", \"Pan\".");
+
+  const [, milk, bread] = await notesIn(`${MINE}/recados`);
+  const { date, ...rest } = milk;
+  assert.ok(Math.abs(date.toMillis() - Date.now()) < 60000);
+  assert.deepEqual(rest, { title: "Leche", content: "2 litros",
+    completed: false, order: 8, creator: "author@example.com", creatorId: UID,
+    color: 0xFFC8E6C9 });
+  assert.equal(bread.order, 9);
+  assert.equal(bread.content, "", "the app stores an empty content as text");
+
+  // Esta lista va por fecha, y aun asi respeta el orden en que se dictaron.
+  const read = JSON.parse((await tool("list_notes", { listId: "recados" }))
+    .content[0].text);
+  assert.deepEqual(read.notes.map((n) => n.title), ["Vieja", "Leche", "Pan"]);
+});
+
+test("add_notes signs a shared list as who writes, not as its owner", async () => {
+  // Cuenta sin correo ni color guardado: un token personal puede ser de una asi.
+  await admin.auth().createUser({ uid: "other-user" });
+  await db.doc(`${THEIRS}/fiesta`).set({ name: "Fiesta", ordered: true,
+    contributors: ["other-user", UID], date: at(1) });
+
+  const added = await tool("add_notes", {
+    listId: "fiesta", notes: [{ title: "Hielo" }] });
+  assert.match(added.content[0].text, /Other people can see this list/);
+  await tool("add_notes", {
+    listId: "fiesta", notes: [{ title: "Vasos" }] }, "sec_other");
+
+  const [ice, glasses] = await notesIn(`${THEIRS}/fiesta`);
+  // `creatorId` es lo que evita que el aviso le llegue a quien la escribio.
+  assert.equal(ice.creatorId, UID);
+  assert.equal(ice.creator, "author@example.com");
+  assert.equal(ice.color, 0xFFC8E6C9, "the writer's colour, not the owner's");
+  assert.deepEqual(
+    [glasses.creatorId, glasses.creator, glasses.color, glasses.order],
+    ["other-user", "other-user", 0xFFFFFFFF, 1]);
+});
+
+test("add_notes only writes where the user has access", async () => {
+  const written = async () => (await db.collectionGroup("notes").get()).docs
+    .filter((d) => [UID, "other-user"].includes(d.ref.path.split("/")[1])).length;
+  const before = await written();
+  const notes = [{ title: "x" }];
+
+  const stranger = await tool("add_notes", { listId: "secreta", notes });
+  assert.equal(stranger.isError, true);
+  assert.deepEqual(stranger, await tool("add_notes", { listId: "nope", notes }),
+    "a stranger's list looks exactly like one that does not exist");
+  const group = await tool("add_notes", { listId: "casa", notes });
+  assert.match(group.content[0].text, /"Casa" is a group/);
+
+  // `viaje` dejo de estar compartida en la prueba anterior de `list_notes`.
+  for (const args of [{ listId: "viaje", notes }, { notes },
+    { listId: "../../other-user/noteslist/secreta", notes },
+    ...[undefined, [], "pan", ["pan"], [null], Array(26).fill({ title: "x" }),
+      [{ title: "vale" }, { title: "  " }], [{ title: "x".repeat(501) }],
+      [{ title: "x", content: "x".repeat(4001) }]]
+      .map((invalid) => ({ listId: "recados", notes: invalid }))]) {
+    assert.equal((await tool("add_notes", args)).isError, true,
+      JSON.stringify(args).slice(0, 80));
+  }
+
+  // Como si la borraran o la dejaran de compartir justo despues de encontrarla.
+  for (const path of [`${THEIRS}/viaje`, `${MINE}/borrada`]) {
+    await assert.rejects(
+      createNotes(UID, db.doc(path), [{ title: "x", content: "" }]),
+      /No list has that id/);
+  }
+  assert.equal(await written(), before,
+    "a rejected call writes nothing, not even its valid notes");
+});
+
+test("concurrent add_notes calls keep their notes together", async () => {
+  await db.doc(`${MINE}/pasillo`).set({ name: "Pasillo", ordered: true,
+    contributors: [UID], date: at(1) });
+  const results = await Promise.all([..."abcdefgh"].map((letter) =>
+    tool("add_notes", { listId: "pasillo",
+      notes: [{ title: `${letter}1` }, { title: `${letter}2` }] })));
+  assert.deepEqual(results.filter((r) => r.isError !== undefined), []);
+
+  const saved = await notesIn(`${MINE}/pasillo`);
+  assert.deepEqual(saved.map((n) => n.order), [...Array(16).keys()]);
+  for (let i = 0; i < saved.length; i += 2) {
+    assert.equal(saved[i].title[0], saved[i + 1].title[0]);
+    assert.deepEqual([saved[i].title[1], saved[i + 1].title[1]], ["1", "2"]);
+  }
+});
+
+test("reminders and notes share the daily limit", async () => {
+  const usage = db.collection("mcpUsage").doc(UID);
+  const usageDay = new Date().toISOString().slice(0, 10);
+  await usage.set({ usageDay, usageCount: 98 });
+  const add = (count) => tool("add_notes", {
+    listId: "recados", notes: Array(count).fill({ title: "x" }) });
+
+  const tooMany = await add(3);
+  assert.equal(tooMany.isError, true);
+  assert.match(tooMany.content[0].text, /2 left today/);
+  assert.notEqual((await add(2)).isError, true, "what fits still goes in");
+  const reminder = await tool("create_reminder", { text: "x" });
+  assert.match(reminder.content[0].text, /0 left today/);
+
+  await usage.set({ usageDay: "2026-01-01", usageCount: 100 });
+  assert.notEqual((await add(1)).isError, true, "a new day starts from zero");
+  assert.equal((await usage.get()).get("usageCount"), 1);
 });

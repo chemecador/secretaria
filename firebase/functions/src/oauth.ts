@@ -391,8 +391,8 @@ function consentPage(client: ClientRecord, params: AuthorizeParams,
 <main>
   <h1>Allow access to Secretaria?</h1>
   <p><strong id="client"></strong> wants to create, read and delete your
-  reminders, and to read your lists and notes, including the ones other people
-  share with you.</p>
+  reminders, to read your lists and notes, and to add notes to those lists,
+  including the ones other people share with you.</p>
   <p>After you accept, it returns to <span class="host" id="host"></span>.
   Only continue if you recognise it.</p>
   <button class="primary" id="allow">Sign in with Google and allow</button>
