@@ -178,6 +178,10 @@ test("authorize GET renders consent, never redirects on a bad client", async () 
   const html = await page.text();
   assert.ok(!html.includes("<script>alert(1)"), "client name must be escaped");
   assert.ok(html.includes("claude.example"));
+  // Los tokens no tienen permisos parciales: la pagina tiene que decir todo lo
+  // que permiten las herramientas del MCP.
+  assert.match(html, /create, read and delete your\s+reminders/);
+  assert.match(html, /read your lists and notes/);
 
   const unknown = await fetch(`${OAUTH}/oauth/authorize?` +
     authorizeQuery("nope", challenge), { redirect: "manual" });
